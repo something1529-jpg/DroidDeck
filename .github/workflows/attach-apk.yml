@@ -1,0 +1,51 @@
+name: Attach APK to a release
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Build run id that holds the droiddeck-apk artifact
+        required: true
+      tag:
+        description: Release tag to attach the APK to
+        required: true
+      asset_name:
+        description: File name for the APK in the release
+        required: true
+
+permissions:
+  actions: read
+  contents: write
+
+jobs:
+  attach:
+    name: Attach the built APK to the release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: droiddeck-apk
+          path: out
+          run-id: ${{ inputs.run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          ASSET: ${{ inputs.asset_name }}
+          RUN: ${{ inputs.run_id }}
+        run: |
+          set -euo pipefail
+          cd out
+          ls -l
+          mv ./*.apk "$ASSET"
+          sha256sum ./*.apk > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          body="Fork test build with PR #1945, produced by [Build APK run $RUN]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$RUN). Signed with the AOSP testkey, so uninstall any store-installed copy before installing this one."
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber ./*.apk SHA256SUMS.txt
+          else
+            gh release create "$TAG" -R "$GITHUB_REPOSITORY" --prerelease --title "Fork APK $TAG" --notes "$body" ./*.apk SHA256SUMS.txt
+          fi
