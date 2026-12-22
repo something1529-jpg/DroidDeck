@@ -991,6 +991,46 @@ def offline_without_anticheat(command, env):
     return command[:2] + [game] + command[3:]
 
 
+def dll_key(name):
+    """The canonical key of an override name: lowercase with one .dll suffix removed."""
+    name = name.strip().lower()
+    return name[:-4] if name.endswith(".dll") else name
+
+
+def dll_name(key):
+    """A canonical key written so that an override parses back to the same key."""
+    return key + ".dll" if key.endswith(".dll") else key
+
+
+# Both launch helpers are staged by name (SessionFiles), so a shared parser would need another
+# staged file; this copy is kept here and in droiddeck-proton-run, and the two must change together.
+def merge_overrides(*values):
+    """One entry per DLL, the last setting winning; a comma-separated name list is split, and an
+    entry that is not NAME=mode stays as it was written."""
+    kept, modes = [], {}
+    for value in values:
+        for entry in (value or "").split(";"):
+            entry = entry.strip()
+            if not entry:
+                continue
+            name, equals, mode = entry.partition("=")
+            parts = [part for part in re.split(r"[, \t]+", mode.strip()) if part]
+            if equals and ("\0" in mode or (parts and all('"' in part for part in parts)
+                                            and not any(part[0] in "nNbBdD" for part in parts))):
+                continue
+            if not equals or not name:
+                if '"' not in entry:
+                    kept.append(entry)
+                continue
+            for part in re.split(r"[, \t]+", name):
+                if '"' in part:
+                    continue
+                part = dll_key(part)
+                if part:
+                    modes[part] = mode.strip()
+    return ";".join(kept + [dll_name(name) + "=" + mode for name, mode in modes.items()])
+
+
 def engine_fixes(exe, args, app_id=""):
     game = Game(exe, args, app_id)
     env, extra, notes = {}, [], []
@@ -998,8 +1038,8 @@ def engine_fixes(exe, args, app_id=""):
         found = check(game)
         if found:
             for name, value in found[0].items():
-                if name == "WINEDLLOVERRIDES" and env.get(name):
-                    value = env[name] + ";" + value
+                if name == "WINEDLLOVERRIDES" and isinstance(value, str):
+                    value = merge_overrides(env.get(name, ""), value)
                 elif name == "WINEPATH" and env.get(name):
                     value = merge_winepath(env[name], value)
                 env[name] = value
@@ -1246,9 +1286,19 @@ def apply_config(env, config, app_id, fixes=None):
         raise ValueError("unsupported environment configuration")
     result = env.copy()
     entries = split_game_gpu(config.get("shared", {}))
+    # An explicit null or empty stored value clears the inherited overrides before the launcher's
+    # own fixes are added.
+    if "WINEDLLOVERRIDES" in entries and entries["WINEDLLOVERRIDES"] in (None, ""):
+        result.pop("WINEDLLOVERRIDES", None)
     for name, value in (fixes or {}).items():
-        if name == "WINEDLLOVERRIDES" and entries.get(name, env.get(name)):
-            value = entries.get(name, env.get(name)) + ";" + value
+        if name == "WINEDLLOVERRIDES" and isinstance(value, str):
+            current = entries.get(name, env.get(name))
+            if isinstance(current, str) and current:
+                merged = merge_overrides(current, value)
+                value = merged if len(merged) <= 8192 else current + ";" + value
+            elif current is not None and not isinstance(current, str):
+                entries[name] = current
+                continue
         elif name == "WINEPATH":
             if name in entries and not isinstance(entries[name], str):
                 continue
@@ -1264,20 +1314,25 @@ def apply_config(env, config, app_id, fixes=None):
         entries[name] = value
     game = split_game_gpu(config.get("games", {}).get(app_id, {}))
     fix = (fixes or {}).get("WINEDLLOVERRIDES")
-    if fix and isinstance(game.get("WINEDLLOVERRIDES"), str):
-        own = game["WINEDLLOVERRIDES"]
-        combined = fix + ";" + own if own else fix
-        if len(combined) > 8192:
+    stored, own = entries.get("WINEDLLOVERRIDES"), game.get("WINEDLLOVERRIDES")
+    if isinstance(stored, str) and isinstance(own, str) and stored and own:
+        merged = merge_overrides(stored, own)
+        if len(merged) <= 8192:
+            game = dict(game, WINEDLLOVERRIDES=merged)
+        elif len(stored + ";" + own) <= 8192:
+            game = dict(game, WINEDLLOVERRIDES=stored + ";" + own)
+        elif isinstance(fix, str) and len(fix + ";" + own) <= 8192:
+            # The shared layer does not fit; keep the automatic fix with the game value.
+            game = dict(game, WINEDLLOVERRIDES=fix + ";" + own)
+        else:
             print("droiddeck-game-env: game WINEDLLOVERRIDES too long to add DroidDeck's overrides; using the game value only", file=sys.stderr)
-            combined = own
-        game = dict(game, WINEDLLOVERRIDES=combined)
     fix_path = (fixes or {}).get("WINEPATH")
     if fix_path and isinstance(game.get("WINEPATH"), str):
-        own = game["WINEPATH"]
-        combined = merge_winepath(own, fix_path) if own else fix_path
+        game_path = game["WINEPATH"]
+        combined = merge_winepath(game_path, fix_path) if game_path else fix_path
         if len(combined) > 8192:
             print("droiddeck-game-env: game WINEPATH too long to add DroidDeck's paths; using the game value only", file=sys.stderr)
-            combined = own
+            combined = game_path
         game = dict(game, WINEPATH=combined)
     entries.update(game)
     for name, value in entries.items():
@@ -1286,6 +1341,16 @@ def apply_config(env, config, app_id, fixes=None):
         if value is None:
             result.pop(name, None)
         elif isinstance(value, str) and "\0" not in value and len(value) <= 8192:
+            # The launcher adds overrides the game needs before this runs; merge the stored setting
+            # into them so each DLL keeps one entry and the stored setting has the last word. An
+            # empty stored value keeps none of them.
+            if name == "WINEDLLOVERRIDES" and value and result.get(name):
+                inherited = result[name]
+                merged = merge_overrides(inherited, value)
+                if len(merged) <= 8192:
+                    value = merged
+                elif len(inherited + ";" + value) <= 8192:
+                    value = inherited + ";" + value
             result[name] = value
         else:
             raise ValueError("invalid environment value")
