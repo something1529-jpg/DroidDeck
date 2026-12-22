@@ -3,7 +3,7 @@ run-name: ${{ github.event_name == 'pull_request' && format('building pr {0} on 
 
 on:
   push:
-    branches: [ main ]
+    branches: [ main, build/steam-shortcut-appid ]
     paths-ignore:
       - '**/*.md'
       - 'LICENSE'
@@ -963,6 +963,41 @@ jobs:
           PYTHON_RESULT: ${{ needs.python-tests.result }}
           STORE_RESULT: ${{ needs.store-tests.result }}
         run: test "$BUILD_RESULT" = success && test "$PYTHON_RESULT" = success && test "$STORE_RESULT" = success
+
+  publish-fork-apk:
+    needs: [build, checks]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/build/steam-shortcut-appid'
+    name: Publish fork APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: droiddeck-apk
+          path: out
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.sha }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          cd out
+          ls -l
+          sha256sum *.apk > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          tag="apk-${SHA:0:7}"
+          body="Test build from \`$SHA\`, produced by [Build APK run $RUN_ID]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$RUN_ID). Signed with the AOSP testkey, so uninstall any store-installed copy before installing this one."
+          if gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$tag" -R "$GITHUB_REPOSITORY" --clobber *.apk SHA256SUMS.txt
+          else
+            gh release create "$tag" -R "$GITHUB_REPOSITORY" --target "$SHA" --prerelease \
+              --title "Fork APK ${SHA:0:7} (steam shortcut app id)" --notes "$body" *.apk SHA256SUMS.txt
+          fi
 
   sign:
     needs: [build, checks]
