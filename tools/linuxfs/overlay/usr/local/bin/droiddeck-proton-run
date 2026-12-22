@@ -22,6 +22,25 @@ VERB = "waitforexitandrun"
 VERBS = (VERB, "run")
 SHORTCUT_BIT = 0x80000000
 STEAM_APP_LIMIT = 2 ** 31
+STEAM_ID_FILES = ("steam_appid.txt", "steam_settings/steam_appid.txt")
+STEAM_SPACEWAR = 480
+STEAM_CLIENT_MARKERS = (b"ISteamClient", b"ISteamApps")
+STEAM_IDENTIFIER = frozenset(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_")
+# steam_api[64].dll spells the interfaces as flat exports, SteamAPI_ISteamClient_GetISteamApps,
+# which names the client on the machine rather than one beside the game.
+STEAM_FLAT_API = b"SteamAPI_"
+STEAM_LIBRARY_DIRS = ("bin", "binaries", "x64", "x86", "x86_64", "win64", "win32")
+STEAM_SCAN = {"folders": 64, "entries": 4096, "files": 256, "bytes": 256 << 20, "client": 64 << 20}
+STEAM_DLL_NAME = re.compile(r"[A-Za-z0-9_.'-]+")
+STEAM_FAMILY_DLLS = ("steam_api", "steam_api64", "steamclient", "steamclient64", "valveapi", "tier0_s", "vstdlib_s")
+STEAM_EMULATOR_FILES = (
+    "steam_emu.ini", "steam_api.ini", "steam_api64.ini", "steamclient.ini", "smartsteamemu.ini",
+    "lumaemu.ini", "coldclientloader.ini", "reloaded.ini", "codex.ini", "rune.ini", "skidrow.ini",
+    "plaza.ini", "flt.ini", "empress.ini", "prophet.ini", "hoodlum.ini", "tenoke.ini", "tinyiso.ini",
+    "3dm.ini", "ali213.ini",
+)
+STEAM_EMULATOR_DIRS = ("steam_settings",)
+STEAM_EMULATOR_RE = re.compile(r"(?:steamclient_loader|coldclientloader|smartsteamloader|smartsteamemu|steamclient64?)\.(?:exe|dll)")
 
 _compat = None
 
@@ -495,7 +514,228 @@ def steam_launches(target, program, root):
     return os.path.relpath(program, target.install).replace(os.sep, "/").lower() in entry.get("launch", ())
 
 
-def environment(env, target, tool_folder, root, window=False, game_id=None):
+def steam_app_id(path):
+    """The app id in a game's own Steam file, unless it is Spacewar or not a real app id."""
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path, encoding="utf-8-sig", errors="replace") as source:
+            text = source.read(64).strip()
+    except OSError:
+        return None
+    value = text.split(maxsplit=1)[0] if text else ""
+    if not (value.isascii() and value.isdigit()):
+        return None
+    app_id = int(value)
+    return app_id if 0 < app_id < STEAM_APP_LIMIT and app_id != STEAM_SPACEWAR else None
+
+
+def steam_id_folders(target):
+    """The exe folder, the start folder and the folders between them, not a start folder's other
+    children, so a game beside its neighbours does not adopt their app id."""
+    folders = []
+    start = os.path.realpath(target.start) if target.start else None
+    folder = os.path.realpath(target.install) if target.install else None
+    candidates = [folder, start]
+    while folder and start and folder != start and folder.startswith(start.rstrip(os.sep) + os.sep):
+        folder = os.path.dirname(folder)
+        candidates.append(folder)
+    for path in candidates:
+        if path and path not in folders and os.path.isdir(path):
+            folders.append(path)
+    return folders
+
+
+def own_steam_id(target):
+    """A game that brings its own Steam names its app id beside its exe or in the start folder."""
+    return any(steam_app_id(os.path.join(folder, name)) is not None
+               for folder in steam_id_folders(target) for name in STEAM_ID_FILES)
+
+
+def scan_entries(path):
+    found = []
+    try:
+        with os.scandir(path) as entries:
+            for entry in entries:
+                if len(found) >= STEAM_SCAN["entries"]:
+                    break
+                found.append(entry)
+    except OSError:
+        return []
+    return sorted(found, key=lambda entry: entry.name)
+
+
+def game_folder(root, path):
+    """A folder entry resolved, only while it is under the game root: a link into another game's
+    folder must not be searched for this game's libraries."""
+    path = os.path.realpath(path)
+    return path if path.startswith(root.rstrip(os.sep) + os.sep) else None
+
+
+def steam_folders(target):
+    """Where a shortcut's Steam libraries can sit: beside the exe, one level inside it, and the same
+    under its bin/x64 folders; only start folders inside the exe folder are searched."""
+    folders, seen = [], set()
+    install = os.path.realpath(target.install) if target.install else None
+    start = os.path.realpath(target.start) if target.start else None
+    roots = []
+    if install and os.path.isdir(install):
+        roots.append(install)
+    if start and os.path.isdir(start) and install and start != install \
+            and start.startswith(install.rstrip(os.sep) + os.sep) and start not in roots:
+        roots.append(start)
+    for root in roots:
+        if len(folders) >= STEAM_SCAN["folders"]:
+            break
+        if root not in seen:
+            seen.add(root)
+            folders.append(root)
+        for entry in scan_entries(root):
+            if len(folders) >= STEAM_SCAN["folders"]:
+                return folders
+            try:
+                if entry.name.startswith(".") or not entry.is_dir():
+                    continue
+            except OSError:
+                continue
+            folder = game_folder(root, entry.path)
+            if folder is None or folder in seen:
+                continue
+            seen.add(folder)
+            folders.append(folder)
+            if entry.name.lower() not in STEAM_LIBRARY_DIRS:
+                continue
+            for child in scan_entries(folder):
+                if len(folders) >= STEAM_SCAN["folders"]:
+                    return folders
+                if child.name.startswith("."):
+                    continue
+                child_folder = game_folder(root, child.path)
+                if child_folder is None or child_folder in seen or not os.path.isdir(child_folder):
+                    continue
+                seen.add(child_folder)
+                folders.append(child_folder)
+    return folders
+
+
+def steam_interface(content, marker):
+    """Whether a marker appears outside a flat-API export name; the stock Steamworks wrapper
+    carries the interface names only there and still loads the client on the machine."""
+    start = 0
+    while (index := content.find(marker, start)) >= 0:
+        begin, end = index, index + len(marker)
+        while begin and content[begin - 1] in STEAM_IDENTIFIER:
+            begin -= 1
+        while end < len(content) and content[end] in STEAM_IDENTIFIER:
+            end += 1
+        if not content[begin:end].startswith(STEAM_FLAT_API):
+            return True
+        start = end
+    return False
+
+
+def implements_steam_client(entry, budget):
+    limit = min(STEAM_SCAN["client"], budget)
+    if limit <= 0:
+        return False, budget
+    try:
+        if entry.stat().st_size > limit:
+            return False, budget
+        with open(entry.path, "rb") as library:
+            content = library.read(limit + 1)
+    except OSError:
+        return False, budget
+    spent = len(content)
+    matched = spent <= limit and content.startswith(b"MZ") and all(
+        steam_interface(content, marker) for marker in STEAM_CLIENT_MARKERS)
+    return matched, max(0, budget - spent)
+
+
+def steam_state(target):
+    """The Steam libraries a shortcut ships, its own app id, and whether it brings a Steam emulator."""
+    if target.kind != "shortcut":
+        return set(), False, False
+    libraries, family = set(), set()
+    emulator, files, budget = False, 0, STEAM_SCAN["bytes"]
+    for folder in steam_folders(target):
+        for entry in scan_entries(folder):
+            try:
+                if entry.is_dir():
+                    emulator = emulator or entry.name.lower() in STEAM_EMULATOR_DIRS
+                    continue
+                if not entry.is_file():
+                    continue
+            except OSError:
+                continue
+            name = entry.name.lower()
+            if name in STEAM_EMULATOR_FILES or STEAM_EMULATOR_RE.fullmatch(name):
+                emulator = True
+            if not name.endswith(".dll") or len(name) == 4:
+                continue
+            if name[:-4] in STEAM_FAMILY_DLLS:
+                family.add(entry.name[:-4])
+            if files < STEAM_SCAN["files"] and budget > 0:
+                files += 1
+                matched, budget = implements_steam_client(entry, budget)
+                if matched:
+                    libraries.add(entry.name[:-4])
+    own_id = own_steam_id(target)
+    # A game with its own app id beside a Steam wrapper uses that wrapper, not the machine's client.
+    emulator = emulator or bool(libraries) or (own_id and bool(family))
+    if emulator:
+        libraries |= family
+    return libraries, own_id, emulator
+
+
+def dll_key(name):
+    name = name.strip().lower()
+    return name[:-4] if name.endswith(".dll") else name
+
+
+# droiddeck-game-env keeps a copy (both files are staged by name); change the two together.
+def merge_overrides(*values):
+    """One entry per DLL, the last setting winning; a comma-separated name list is split."""
+    entries = {}
+    for value in values:
+        for entry in (value or "").split(";"):
+            entry = entry.strip()
+            if not entry:
+                continue
+            name, equals, mode = entry.partition("=")
+            if not equals or not name:
+                entries[("", entry)] = entry
+                continue
+            for part in re.split(r"[, \t]+", name):
+                part = dll_key(part)
+                if part:
+                    entries[("dll", part)] = part + "=" + mode.strip()
+    return ";".join(entries.values())
+
+
+def prefer_game_steam_client(env, state):
+    """Load a shortcut's own Steam libraries instead of Wine's bridges, which expect the client on
+    the machine."""
+    steam, _, emulator = state
+    if not steam and not emulator:
+        return
+    caller = env.get("WINEDLLOVERRIDES", "")
+    entries = merge_overrides(caller)
+    named = {dll_key(entry.partition("=")[0]) for entry in entries.split(";") if "=" in entry}
+    added = [name.lower() + "=n,b" for name in sorted(steam)
+             if STEAM_DLL_NAME.fullmatch(name) and name.lower() not in named]
+    if "lsteamclient" not in named:
+        added.append("lsteamclient=d")
+    if not added:
+        return
+    defaults = ";".join(added)
+    expanded = merge_overrides(entries, defaults)
+    compact = (caller + ";" if caller else "") + defaults
+    chosen = expanded if len(expanded) <= 8192 else (compact if len(compact) <= 8192 else None)
+    if chosen is not None:
+        env["WINEDLLOVERRIDES"] = chosen
+
+
+def environment(env, target, tool_folder, root, window=False, game_id=None, state=None):
     env = dict(env)
     steamapps = [os.path.join(lib, "steamapps") for lib in libraries(root)]
     env.update({
@@ -506,13 +746,19 @@ def environment(env, target, tool_folder, root, window=False, game_id=None):
         "STEAM_COMPAT_TOOL_PATHS": tool_folder,
         "STEAM_COMPAT_SHADER_PATH": os.path.join(target.library, "steamapps", "shadercache", target.appid),
     })
+    steam, own_id, emulator = steam_state(target) if state is None else state
     number = int(target.appid)
     if number < STEAM_APP_LIMIT:
         env.update(SteamAppId=target.appid, SteamGameId=target.appid, SteamOverlayGameId=target.appid,
                    STEAM_COMPAT_APP_ID=target.appid)
     else:
         game = str(number << 32 | 0x02000000)
-        env.update(SteamAppId="0", STEAM_COMPAT_APP_ID="0", SteamGameId=game, SteamOverlayGameId=game)
+        if target.kind == "shortcut" and (steam or own_id or emulator):
+            for name in ("SteamAppId", "SteamGameId", "SteamOverlayGameId"):
+                env.pop(name, None)
+            env["STEAM_COMPAT_APP_ID"] = "0"
+        else:
+            env.update(SteamAppId="0", STEAM_COMPAT_APP_ID="0", SteamGameId=game, SteamOverlayGameId=game)
     if game_id:
         env.update(SteamGameId=game_id, SteamOverlayGameId=game_id)
     # Wine sees DroidDeck's pads as Steam virtual pads (28de:11ff), and SDL2 ignores those unless Steam sets this.
@@ -617,7 +863,8 @@ def main(argv):
         return 69
     folder, command = available[name]
     os.makedirs(target.compatdata, exist_ok=True)
-    env = environment({**os.environ, **extra}, target, folder, root, window, game_id)
+    state = steam_state(target)
+    env = environment({**os.environ, **extra}, target, folder, root, window, game_id, state)
     env.update(extra)
     if not argv:
         install = env["STEAM_COMPAT_INSTALL_PATH"]
@@ -632,6 +879,7 @@ def main(argv):
             args = own + args
     if app is None and verb == VERB:
         env["DROIDDECK_DESKTOP_PROGRAM"] = program
+    prefer_game_steam_client(env, state)
     say("%s with %s (%s), %s prefix %s%s" % (program, name, why, target.kind, target.compatdata,
                                               ", without the Steam client" if app is not None else ""))
     try:
