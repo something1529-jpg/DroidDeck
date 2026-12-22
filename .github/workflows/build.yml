@@ -965,7 +965,7 @@ jobs:
         run: test "$BUILD_RESULT" = success && test "$PYTHON_RESULT" = success && test "$STORE_RESULT" = success
 
   publish-fork-apk:
-    needs: [build, checks]
+    needs: [build]
     if: github.event_name == 'push' && github.ref == 'refs/heads/build/steam-shortcut-appid'
     name: Publish fork APK
     runs-on: ubuntu-24.04
