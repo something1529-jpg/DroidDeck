@@ -22,6 +22,8 @@ VERB = "waitforexitandrun"
 VERBS = (VERB, "run")
 SHORTCUT_BIT = 0x80000000
 STEAM_APP_LIMIT = 2 ** 31
+STEAM_ID_FILES = ("steam_appid.txt", "steam_settings/steam_appid.txt")
+STEAM_SPACEWAR = 480
 
 _compat = None
 
@@ -495,6 +497,58 @@ def steam_launches(target, program, root):
     return os.path.relpath(program, target.install).replace(os.sep, "/").lower() in entry.get("launch", ())
 
 
+def steam_app_id(path):
+    """The app id in a game's own file, when it names a real Steam app rather than Spacewar or a placeholder."""
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path, encoding="utf-8-sig", errors="replace") as source:
+            text = source.read(64).strip()
+    except OSError:
+        return None
+    value = text.split(maxsplit=1)[0] if text else ""
+    if not (value.isascii() and value.isdigit()):
+        return None
+    app_id = int(value)
+    return app_id if 0 < app_id < STEAM_APP_LIMIT and app_id != STEAM_SPACEWAR else None
+
+
+def steam_id_folders(target):
+    """The exe's folder, the folder the shortcut starts in, and the folders between them, but not the
+    start folder's other children: a game bundled beside its neighbours must not adopt their app id."""
+    folders, seen = [], set()
+
+    def add(path):
+        if not path:
+            return
+        path = os.path.realpath(path)
+        if path not in seen and os.path.isdir(path):
+            seen.add(path)
+            folders.append(path)
+
+    add(target.install)
+    add(target.start)
+    if target.install and target.start:
+        start = os.path.realpath(target.start)
+        folder = os.path.realpath(target.install)
+        if folder.startswith(start.rstrip(os.sep) + os.sep):
+            while folder != start:
+                parent = os.path.dirname(folder)
+                if parent == folder:
+                    break
+                folder = parent
+                add(folder)
+    return folders
+
+
+def own_steam_id(target):
+    """A game that brings its own Steam service names the app id beside its exe or in the folder the
+    shortcut starts in; a zeroed SteamAppId in the environment takes precedence over that file and
+    fails its Steam init."""
+    return any(steam_app_id(os.path.join(folder, name)) is not None
+               for folder in steam_id_folders(target) for name in STEAM_ID_FILES)
+
+
 def environment(env, target, tool_folder, root, window=False, game_id=None):
     env = dict(env)
     steamapps = [os.path.join(lib, "steamapps") for lib in libraries(root)]
@@ -512,7 +566,12 @@ def environment(env, target, tool_folder, root, window=False, game_id=None):
                    STEAM_COMPAT_APP_ID=target.appid)
     else:
         game = str(number << 32 | 0x02000000)
-        env.update(SteamAppId="0", STEAM_COMPAT_APP_ID="0", SteamGameId=game, SteamOverlayGameId=game)
+        if target.kind == "shortcut" and own_steam_id(target):
+            for name in ("SteamAppId", "SteamGameId", "SteamOverlayGameId"):
+                env.pop(name, None)
+            env["STEAM_COMPAT_APP_ID"] = "0"
+        else:
+            env.update(SteamAppId="0", STEAM_COMPAT_APP_ID="0", SteamGameId=game, SteamOverlayGameId=game)
     if game_id:
         env.update(SteamGameId=game_id, SteamOverlayGameId=game_id)
     # Wine sees DroidDeck's pads as Steam virtual pads (28de:11ff), and SDL2 ignores those unless Steam sets this.
